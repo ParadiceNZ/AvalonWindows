@@ -11371,9 +11371,26 @@ static void moe_hosted_server(moe_hosted_state * st) {
     for (;;) {
         {
             std::unique_lock<std::mutex> lock(st->server_mu);
-            st->server_cv.wait(lock, [st] { return st->server_stop || st->server_pending > 0; });
+            // server_pending is lowered by publications served by any thread, a replayed graph's too (never counted):
+            // it can reach 0 with an eager block not yet published, whose launcher then blocks in a launch that waits for
+            // the device (HIP, a cold cache: every first request hung). Asleep, the mailbox is still looked at every 2 ms
+            const bool woken = st->server_cv.wait_for(lock, std::chrono::milliseconds(2),
+                                                      [st] { return st->server_stop || st->server_pending > 0; });
             if (st->server_stop) {
                 return;
+            }
+            if (!woken) {
+                lock.unlock();
+                std::unique_lock<std::mutex> serving(st->serve_mu, std::try_to_lock);
+                if (serving.owns_lock()) {
+                    const uint32_t seq = __atomic_load_n(&st->h_mail->seq, __ATOMIC_ACQUIRE);
+                    if (seq != st->last_seq) {
+                        st->last_seq = seq;
+                        moe_hosted_serve_one(st, seq);
+                    }
+                    seen = st->last_seq;
+                }
+                continue;
             }
         }
         for (;;) {
