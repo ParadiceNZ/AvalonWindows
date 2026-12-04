@@ -5,14 +5,14 @@ A fork of [Avalon](https://github.com/freriadoc/Avalon) specifically fine-tuned 
 
 Contains Windows-specific code paths focusing on doing everything possible to maximise both prompt reading and token generation speed.
 
-(coming soon: a table showing a comparison to current upstream Avalon builds)
+As-of December 4, 2026, also runs Qwen4 35B-A3B (tested with Q4_K_M) alongside Qwen3.8 Flash Next.
 
 ## Results
 
 Comparing Avalon's base recommendations (from Avalon README), on an RX 7800 XT 16GB, Ryzen 7 7800X3D, 96GB DDR5.
 Greedy decoding, 512 tokens, MTP with 2 draft tokens, 3 rounds (the median; the short-prompt case: 3 x 4 prompts).
 
-### Generation, tokens per second (t/s), with MTP 2-draft tokens - higher is better
+### Generation, tokens per second (t/s), with MTP 2-draft tokens - higher is better (Qwen3.8 Flash Next IQ3KS)
 
 | case | Avalon | AvalonWindows | AvalonWindows + recommended settings |
 |---|---|---|---|
