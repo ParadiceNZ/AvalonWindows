@@ -11119,6 +11119,28 @@ static void moe_hosted_server_loop() {
 bool ggml_cuda_moe_hosted_wait(void * stream_ptr, void * event_ptr, int device) {
     cudaStream_t stream = (cudaStream_t) stream_ptr;
     cudaEvent_t event = (cudaEvent_t) event_ptr;
+    // a stream is polled through an event recorded at its end, not by cudaStreamQuery: HIP 7.2 on Windows, Qwen4-35B-A3B
+    // with its MTP draft at -ub 16384, a prompt of one ubatch (the target's rows to the draft on the device, a decode
+    // synchronized right after the prompt's graph, whose last command was the record of a prefetch slot's event):
+    // cudaStreamQuery answered "not ready" for good in every run, with every stream idle and the GPU idle; a command queued
+    // after the graph (a copy, a kernel), or this event polled instead, and every run answered
+    cudaEvent_t stream_end = nullptr;
+    if (!event && stream) {
+        static thread_local cudaEvent_t ev_end[GGML_CUDA_MAX_DEVICES] = {};
+        const int d = device >= 0 && device < GGML_CUDA_MAX_DEVICES ? device : 0;
+        if (!ev_end[d] && device >= 0) {
+            ggml_cuda_set_device(d);   // the event on the stream's device
+        }
+        if (!ev_end[d] && cudaEventCreateWithFlags(&ev_end[d], cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ev_end[d] = nullptr;
+        }
+        if (ev_end[d] && cudaEventRecord(ev_end[d], stream) == cudaSuccess) {
+            stream_end = ev_end[d];
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
     // the rows a launched graph waits for, before anything else (and without a hosted MoE: the wait would never end)
     moe_host_rows_run();
     if (moe_hosted_server_on()) {
@@ -11136,7 +11158,7 @@ bool ggml_cuda_moe_hosted_wait(void * stream_ptr, void * event_ptr, int device) 
         }
         g_srv_cv.notify_one();
         for (;;) {
-            const cudaError_t done = event ? cudaEventQuery(event) : cudaStreamQuery(stream);
+            const cudaError_t done = event ? cudaEventQuery(event) : stream_end ? cudaEventQuery(stream_end) : cudaStreamQuery(stream);
             if (done != cudaErrorNotReady) {
                 g_srv_waiters.fetch_sub(1, std::memory_order_acq_rel);
                 CUDA_CHECK(done);
@@ -11184,7 +11206,7 @@ bool ggml_cuda_moe_hosted_wait(void * stream_ptr, void * event_ptr, int device) 
     const bool tl_on = !st->tl_host.empty();
     for (;;) {
         const int64_t tq = tl_on ? moe_tl_now_ns() : 0;
-        const cudaError_t done = event ? cudaEventQuery(event) : cudaStreamQuery(stream);
+        const cudaError_t done = event ? cudaEventQuery(event) : stream_end ? cudaEventQuery(stream_end) : cudaStreamQuery(stream);
         if (tl_on) {
             st->tl_q_ns += moe_tl_now_ns() - tq;
             st->tl_q_n++;
