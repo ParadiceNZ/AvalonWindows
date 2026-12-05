@@ -1103,6 +1103,10 @@ size_t llama_host_room_bytes() {
         }
     }
     return room;
+#elif defined(_WIN32)
+    MEMORYSTATUSEX ms = {};
+    ms.dwLength = sizeof(ms);
+    return GlobalMemoryStatusEx(&ms) ? (size_t) ms.ullAvailPhys : SIZE_MAX;
 #else
     return SIZE_MAX;
 #endif
