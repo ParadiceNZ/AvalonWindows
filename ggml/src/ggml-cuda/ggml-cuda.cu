@@ -8738,6 +8738,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_moe_cache_watch(cuda_ctx->device, (void *) cuda_ctx->stream());
 
     // the q8_1 reuse buffer (ggml_cuda_q8_1_reuse): allocated here, never inside a graph capture;
     // 1 MiB holds the activations of up to 64 rows of 10240 (larger ones are not reused)
