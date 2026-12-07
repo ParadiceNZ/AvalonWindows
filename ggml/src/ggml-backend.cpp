@@ -2734,7 +2734,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     // A prefill graph after another keeps them (and the in-place reads' pins) without waiting: the wait on the
     // previous graph's last expert products would serialize the ubatches of a pipeline over several GPUs; a slot's
     // reuse already waits on the GPU for its previous user (pf.free)
-    if (!ggml_backend_sched_graph_prefetches(sched)) {
+    // ... unless the MoE cache is waiting to resize (WATCH): then they go back now, and moe_cache_lend lends none until it has
+    if (!ggml_backend_sched_graph_prefetches(sched) ||
+            (sched->moe_cache_session && ggml_moe_cache.release_wanted && ggml_moe_cache.release_wanted(sched->moe_cache_session))) {
         ggml_backend_sched_prefetch_restore(sched);
     }
     // GGML_CUDA_MOE_RING_PREFILL: the zones of each GPU whose hosted prompt blocks stream their experts, as one ring

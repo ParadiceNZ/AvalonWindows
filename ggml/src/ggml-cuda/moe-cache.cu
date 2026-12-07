@@ -7522,6 +7522,11 @@ static int moe_cache_lend(void * opaque, void * backend, size_t bytes, void ** z
         return 0;
     }
 
+    // WATCH: a resize is waiting for the zones to come back: none is lent until it is done (the prompt reads without
+    // the prefetch meanwhile)
+    if (session->release_wanted.load()) {
+        return 0;
+    }
     std::unique_lock<std::mutex> lock(session->mu);
     // PREGATE: a prefill moves entries: no prefetch may be copying meanwhile
     device->pregate_window = false;
@@ -13855,8 +13860,12 @@ static bool moe_cache_rebuild(moe_cache_session & session, moe_cache_device & de
             busy = "memory borrowed";
         }
     }
-    if (loans && !session.release_wanted.exchange(true)) {
-        GGML_LOG_INFO("[moe-cache] CUDA%d watch: resize after the compute buffers are given back\n", device.physical);
+    // a zone lent to the prefetch is kept across a prompt's graphs until the answer starts (400 s and more for a long
+    // prompt): release_wanted also asks the schedulers to give it back before their next graph, and moe_cache_lend
+    // lends none until the resize is done
+    if ((loans || busy) && !session.release_wanted.exchange(true)) {
+        GGML_LOG_INFO("[moe-cache] CUDA%d watch: resize after the %s given back\n", device.physical,
+                loans ? "compute buffers are" : "prefetch's zones are");
     }
     if (busy || loans) {
         if (busy) {
@@ -13929,7 +13938,14 @@ static bool moe_cache_rebuild(moe_cache_session & session, moe_cache_device & de
     moe_cache_build_pools(session, device, false);
     built = device.allocated_bytes - before;
     session.release_wanted.store(false);   // the next reservations borrow from the new slabs
-    if (!device.ranking_src.empty()) {
+    // the new slabs start empty: the ranking's hottest experts are installed again, as at load (moe_cache_preload, which
+    // also makes the ranking again), so the cache isn't refilled one demand at a time over PCIe during the next prompt.
+    // GGML_CUDA_MOE_CACHE_RESIZE_PRELOAD=0: as before, the ranking resolved and the cache left to fill
+    static const bool repreload = !getenv("GGML_CUDA_MOE_CACHE_RESIZE_PRELOAD") || atoi(getenv("GGML_CUDA_MOE_CACHE_RESIZE_PRELOAD")) != 0;
+    if (repreload) {
+        moe_cache_preload(session, device);
+    }
+    if (device.ranking.empty() && !device.ranking_src.empty()) {
         moe_cache_ranking_resolve(device);
     }
     // the hosted layers' pools, as moe_hosted_register finds them
