@@ -2625,6 +2625,12 @@ static bool moe_cache_d3dkmt_free(int physical, size_t & free_out, size_t & tota
 // the usage is over the budget, which drops when another program takes VRAM)
 static size_t moe_cache_env_mb(const char * name, size_t dflt);   // (defined with the other settings)
 
+// WATCH is off unless GGML_CUDA_MOE_CACHE_AUTORESIZE=1: the cache sized within the WDDM budget and resized when it moves
+static bool moe_cache_watch_on() {
+    static const bool on = getenv("GGML_CUDA_MOE_CACHE_AUTORESIZE") && atoi(getenv("GGML_CUDA_MOE_CACHE_AUTORESIZE")) != 0;
+    return on;
+}
+
 static bool moe_cache_d3dkmt_budget(int physical, uint64_t & budget, uint64_t & usage) {
     using open_fn  = NTSTATUS (APIENTRY *)(D3DKMT_OPENADAPTERFROMLUID *);
     using query_fn = NTSTATUS (APIENTRY *)(D3DKMT_QUERYVIDEOMEMORYINFO *);
@@ -2728,7 +2734,7 @@ static bool moe_cache_prepare_budget(
             // over at every start): GGML_CUDA_MOE_CACHE_WDDM_SLACK_MB, 1024 by default (the watch's own margin)
             static const uint64_t wddm_slack = (uint64_t) moe_cache_env_mb("GGML_CUDA_MOE_CACHE_WDDM_SLACK_MB", 1024) << 20;
             uint64_t wddm_budget = 0, wddm_usage = 0;
-            if (moe_cache_d3dkmt_budget(device.physical, wddm_budget, wddm_usage) && wddm_budget > 0) {
+            if (moe_cache_watch_on() && moe_cache_d3dkmt_budget(device.physical, wddm_budget, wddm_usage) && wddm_budget > 0) {
                 const size_t room = wddm_budget > wddm_usage + wddm_slack ? (size_t) (wddm_budget - wddm_usage - wddm_slack) : 0;
                 if (room < free_memory) {
                     MOE_CACHE_LOG("[moe-cache] CUDA%d free source=wddm budget: %zu MiB (budget %llu MiB, usage %llu MiB, slack %llu MiB), was %zu MiB\n",
@@ -14788,7 +14794,7 @@ void ggml_cuda_moe_cache_watch(int device, void * stream) {
 #if defined(GGML_USE_HIP) && defined(_WIN32)
     static const int64_t period_us = moe_cache_env_mb("GGML_CUDA_MOE_CACHE_WATCH_MS", 2000) * 1000;
     static std::atomic<int64_t> next_us[GGML_CUDA_MAX_DEVICES];
-    if (period_us <= 0 || device < 0 || device >= GGML_CUDA_MAX_DEVICES ||
+    if (!moe_cache_watch_on() || period_us <= 0 || device < 0 || device >= GGML_CUDA_MAX_DEVICES ||
         g_session_count.load(std::memory_order_acquire) == 0) {
         return;
     }
