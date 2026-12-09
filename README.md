@@ -72,7 +72,6 @@ Open a Command Prompt and run (pick any folder you like instead of `I:\`):
 cd /d I:\
 git clone https://github.com/ParadiceNZ/AvalonWindows.git
 cd AvalonWindows
-git checkout pr/windows-all
 ```
 
 ### 5. Find your GPU's target name
