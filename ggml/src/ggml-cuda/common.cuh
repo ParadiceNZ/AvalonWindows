@@ -237,6 +237,15 @@ void ggml_cuda_error(const char * stmt, const char * func, const char * file, in
 
 #define CUDA_CHECK(err) CUDA_CHECK_GEN(err, cudaSuccess, cudaGetErrorString)
 
+// Device memory set before any kernel reads it (counters, tickets): cudaMemset runs on the legacy stream, unordered with
+// ggml's non-blocking streams, and a kernel launched right after it on one of them read the old bytes (gfx1100: 82 of 300
+// reads under ROCm 7.2.4, 298 of 300 under 10.2; a counter left by a freed buffer made k_host_rows_wait wait forever).
+// The legacy stream waited for: not the non-blocking streams (a hosted MoE kernel waiting for the host is not waited for)
+static inline cudaError_t ggml_cuda_memset_now(void * ptr, int value, size_t bytes) {
+    const cudaError_t err = cudaMemset(ptr, value, bytes);
+    return err != cudaSuccess ? err : cudaStreamSynchronize(nullptr);
+}
+
 
 #if CUDART_VERSION >= 12000 || defined(GGML_USE_MUSA)
     static const char * cublas_get_error_str(const cublasStatus_t err) {
@@ -1614,6 +1623,9 @@ struct ggml_backend_cuda_context {
     // the product's node and the image, until the product has run
     const ggml_tensor * x16_mm = nullptr;
     const void *        x16_p  = nullptr;
+    // a GDN whose output is written in FP16 for its gated norm (GGML_CUDA_GDN_O16): planned at its node, written by it
+    const ggml_tensor * gdn_o16      = nullptr;
+    const ggml_tensor * gdn_o16_done = nullptr;
     ggml_cuda_dense_f16_res x16_res;   // x set: no image, the product from the streams the norm read
     // the last scratch group of the previous graph given to graph_optimize (ggml_cuda_add_mmq_scratch), for a graph
     // that continues it (a prefill's gate in the split after its up, each split taking one prefetched weight)
@@ -1684,6 +1696,8 @@ struct ggml_backend_cuda_context {
     // the l2 norm of q and k (its SCALE node, GGML_TENSOR_FLAG_ELIDED) that a prompt batch's convolution wrote in the
     // q and k channels of its own output (the tensor): the gated delta net reads them there
     std::unordered_map<const ggml_tensor *, const ggml_tensor *> conv_qk_inplace;
+    // those conv outputs written in FP16 (GGML_CUDA_GDN_F16): q, k and v for the chunked gated delta rule of 64 tokens
+    std::unordered_set<const ggml_tensor *> conv_out_f16;
     // GGML_TENSOR_FLAG_ELIDED nodes that had to be computed after all (their fusion refused at run time): device memory
     // of their own until the end of the graph, the data pointers (theirs and their views') to put back
     struct elided_rescue { void * mem; std::vector<std::pair<ggml_tensor *, void *>> saved; bool pooled = false; };

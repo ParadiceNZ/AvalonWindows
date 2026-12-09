@@ -4171,7 +4171,7 @@ static void moe_cache_arena_create(moe_cache_device & device) {
         }
         int * d = nullptr;
         if (cudaMalloc((void **) &d, (size_t) rows * n * sizeof(int)) == cudaSuccess &&
-                cudaMemset(d, 0, (size_t) rows * n * sizeof(int)) == cudaSuccess) {
+                ggml_cuda_memset_now(d, 0, (size_t) rows * n * sizeof(int)) == cudaSuccess) {
             g_prefill_counts_n = n;
             g_prefill_counts_rows = rows;
             g_prefill_counts.store(d, std::memory_order_release);
@@ -8758,16 +8758,9 @@ bool ggml_cuda_host_rows_node(ggml_backend_cuda_context & ctx, ggml_tensor * nod
     if (!g_rows_ticket) {
         ggml_cuda_set_device(ctx.device);
         CUDA_CHECK(cudaMalloc((void **) &g_rows_ticket, sizeof(uint32_t)));
-        // zeroed before the kernel reads it: on its stream when launched now; a cudaMemset alone ran on the legacy stream,
-        // unordered with the context's (non-blocking) one, and the kernel could read the bytes a freed buffer left there,
-        // then wait for that batch forever (UD-Q4_K_XL in quant_quality's warm-up: k_host_rows_wait resident, the host's
-        // batch written, 7 Dec.). In a capture, not a node of the graph (each replay would zero it): done and waited for now
-        if (now) {
-            CUDA_CHECK(cudaMemsetAsync(g_rows_ticket, 0, sizeof(uint32_t), ctx.stream()));
-        } else {
-            CUDA_CHECK(cudaMemset(g_rows_ticket, 0, sizeof(uint32_t)));
-            CUDA_CHECK(cudaStreamSynchronize(nullptr));
-        }
+        // zeroed and waited for (not a node of a capture, whose every replay would zero it): the kernel read the bytes a
+        // freed buffer left there, then waited for that batch forever (UD-Q4_K_XL in quant_quality's warm-up, 7 Dec.)
+        CUDA_CHECK(ggml_cuda_memset_now(g_rows_ticket, 0, sizeof(uint32_t)));
         g_rows_ticket_device = ctx.device;
         MOE_CACHE_LOG("[moe-cache] CUDA%d host rows: ticket allocated%s\n", ctx.device, now ? "" : " during a capture");
     }
@@ -10374,6 +10367,23 @@ static bool moe_split_enabled() {
 #if defined(_WIN32)
     // off by default: on Windows the GPU can hang in k_moe_split_wait until the driver resets it (TDR)
     static const bool enabled = getenv("GGML_CUDA_MOE_SPLIT") && atoi(getenv("GGML_CUDA_MOE_SPLIT")) != 0;
+#elif defined(GGML_USE_HIP)
+    // off by default with GPU_MAX_HW_QUEUES < 3 too (RDNA2's setting against the first-launch stall, Avalon#15): the
+    // streams then share a hardware queue, and k_moe_split_wait spinning on the compute stream holds back the moved
+    // expert's copy it waits for (RX 6800, IQ3_S experts: the GPU busy for good at the first or third prompt, 4 of 5
+    // starts; 0 of 8 with 4 queues or with SPLIT off). GGML_CUDA_MOE_SPLIT=1 / 0 forces it
+    static const bool enabled = [] {
+        if (getenv("GGML_CUDA_MOE_SPLIT")) {
+            return atoi(getenv("GGML_CUDA_MOE_SPLIT")) != 0;
+        }
+        const char * q = getenv("GPU_MAX_HW_QUEUES");
+        if (q && atoi(q) > 0 && atoi(q) < 3) {
+            GGML_LOG_WARN("[moe-cache] SPLIT off: GPU_MAX_HW_QUEUES=%s shares a hardware queue between the streams "
+                          "(GGML_CUDA_MOE_SPLIT=1 forces it)\n", q);
+            return false;
+        }
+        return true;
+    }();
 #else
     static const bool enabled = !getenv("GGML_CUDA_MOE_SPLIT") || atoi(getenv("GGML_CUDA_MOE_SPLIT")) != 0;
 #endif
@@ -11978,7 +11988,7 @@ static moe_hosted_state * moe_hosted_state_for(moe_cache_session & session, moe_
     if (!moe_hosted_host_alloc((void **) &st->h_mail, sizeof(moe_hosted_mailbox)) ||
         !(st->m_mail = moe_hosted_device_ptr(st->h_mail)) ||
         cudaMalloc((void **) &st->d_seq, 2 * sizeof(uint32_t)) != cudaSuccess ||   // [0] seq, [1] blocks done (stage)
-        cudaMemset(st->d_seq, 0, 2 * sizeof(uint32_t)) != cudaSuccess) {
+        ggml_cuda_memset_now(st->d_seq, 0, 2 * sizeof(uint32_t)) != cudaSuccess) {
         (void) cudaGetLastError();
         return nullptr;
     }
@@ -12168,7 +12178,7 @@ static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_d
          (!split || ((layer->m_plank = moe_hosted_device_ptr(layer->h_plank)) && (layer->m_src = moe_hosted_device_ptr(layer->h_src)) &&
                      (layer->m_plan2k = moe_hosted_device_ptr(layer->h_plan2k))));
     ok = ok && cudaMalloc((void **) &layer->d_fetch, (1 + 3 * MOE_SPLIT_FETCH_MAX) * sizeof(uint64_t)) == cudaSuccess &&
-         cudaMemset(layer->d_fetch, 0, sizeof(uint64_t)) == cudaSuccess &&
+         ggml_cuda_memset_now(layer->d_fetch, 0, sizeof(uint64_t)) == cudaSuccess &&
          cudaMalloc((void **) &layer->d_act_ids, rows * sizeof(int32_t)) == cudaSuccess &&
          cudaMalloc((void **) &layer->d_expect, 4 * sizeof(uint32_t)) == cudaSuccess;
     if (ok) {
@@ -12177,7 +12187,7 @@ static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_d
             act_ids[row] = row / n_used;
         }
         ok = cudaMemcpy(layer->d_act_ids, act_ids.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
-             cudaMemset(layer->d_expect, 0, 4 * sizeof(uint32_t)) == cudaSuccess;
+             ggml_cuda_memset_now(layer->d_expect, 0, 4 * sizeof(uint32_t)) == cudaSuccess;
     }
     if (!ok) {
         (void) cudaGetLastError();
@@ -12190,9 +12200,9 @@ static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_d
             if (cudaMalloc((void **) &st.d_q8_act, act_bytes) != cudaSuccess ||
                 cudaMalloc((void **) &st.d_q8_mid, mid_bytes) != cudaSuccess ||
                 cudaMalloc((void **) &st.d_q8_count, mid_bytes / sizeof(block_q8_1) * sizeof(unsigned)) != cudaSuccess ||
-                cudaMemset(st.d_q8_count, 0, mid_bytes / sizeof(block_q8_1) * sizeof(unsigned)) != cudaSuccess ||
+                ggml_cuda_memset_now(st.d_q8_count, 0, mid_bytes / sizeof(block_q8_1) * sizeof(unsigned)) != cudaSuccess ||
                 cudaMalloc((void **) &st.d_chunk_cnt, 2 * MOE_GROUP_MAX_ROWS * sizeof(unsigned)) != cudaSuccess ||
-                cudaMemset(st.d_chunk_cnt, 0, 2 * MOE_GROUP_MAX_ROWS * sizeof(unsigned)) != cudaSuccess) {
+                ggml_cuda_memset_now(st.d_chunk_cnt, 0, 2 * MOE_GROUP_MAX_ROWS * sizeof(unsigned)) != cudaSuccess) {
                 GGML_ABORT("MoE block hosted by the GPU: allocation failed");
             }
             st.q8_act_bytes = act_bytes;
@@ -12396,7 +12406,7 @@ static void moe_split_cards_create(moe_cache_session & session, moe_hosted_state
         }
         const bool ok = cudaStreamCreateWithFlags(&card.stream, cudaStreamNonBlocking) == cudaSuccess &&
             cudaMalloc((void **) &card.d_last, MOE_SPLIT_MAX_SLOTS * sizeof(uint32_t)) == cudaSuccess &&
-            cudaMemset(card.d_last, 0, MOE_SPLIT_MAX_SLOTS * sizeof(uint32_t)) == cudaSuccess &&
+            ggml_cuda_memset_now(card.d_last, 0, MOE_SPLIT_MAX_SLOTS * sizeof(uint32_t)) == cudaSuccess &&
             cudaMalloc((void **) &card.d_seq, sizeof(uint32_t)) == cudaSuccess &&
             // each plan followed by its chunk list (moe_group_list), as on the hosting card
             cudaMalloc((void **) &card.d_plan, (size_t) 3 * rows * sizeof(uint64_t) + MOE_GROUP_WORDS_ALL * sizeof(int32_t)) == cudaSuccess &&
@@ -12410,7 +12420,7 @@ static void moe_split_cards_create(moe_cache_session & session, moe_hosted_state
             cudaMalloc((void **) &card.d_q8_count, mid_blocks * sizeof(unsigned)) == cudaSuccess &&
             cudaMalloc((void **) &card.d_res, (size_t) MOE_SPLIT_PSUM_TOKENS * n_used * n_embd * sizeof(float)) == cudaSuccess &&
             cudaMalloc((void **) &card.d_w, (size_t) rows * sizeof(float)) == cudaSuccess &&
-            cudaMemset(card.d_q8_count, 0, mid_blocks * sizeof(unsigned)) == cudaSuccess;
+            ggml_cuda_memset_now(card.d_q8_count, 0, mid_blocks * sizeof(unsigned)) == cudaSuccess;
         if (!ok) {
             (void) cudaGetLastError();
             GGML_ABORT("EXPERT SPLIT: allocation on device %d failed", card.device->logical);
@@ -13493,7 +13503,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
         const bool scored = !prof.empty() && moe_cache_layer_number(w[0]->name, L) && L >= 0 && (size_t) (L + 1) * n_expert <= prof.size();
         for (int64_t g = 0; g < n_groups; g++) {
             const size_t first = early_order.size();
-            const int64_t e_end = (g + 1)*G < n_expert - 1 ? (g + 1)*G : n_expert - 1;   // not std::min<int64_t>: clang-cl's HIP host build
+            const int64_t e_end = (g + 1)*G < n_expert - 1 ? (g + 1)*G : n_expert - 1;
             for (int64_t e = g*G; e < e_end; e++) {
                 if (!xe[0][e]) {
                     early_order.push_back(e);
@@ -13931,7 +13941,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                         done += n;
                         a8.clear(); ex.clear(); src.clear(); at.clear();
                     }
-                    __atomic_store_n((int32_t *) rp->h_flag, (int32_t) (bound < INT32_MAX ? bound : INT32_MAX), __ATOMIC_RELEASE);
+                    __atomic_store_n((int32_t *) rp->h_flag, bound < INT32_MAX ? (int32_t) bound : INT32_MAX, __ATOMIC_RELEASE);
                     rp->cpu.advance_to(bound);
                 };
                 size_t pass = 0, i = 0;
@@ -14285,7 +14295,7 @@ static bool moe_shexp_prepare(moe_hosted_state * st, moe_hosted_layer * layer, c
             }
             CUDA_CHECK(cudaMalloc((void **) &st->d_sx_mid, mid_blocks * sizeof(block_q8_1)));
             CUDA_CHECK(cudaMalloc((void **) &st->d_sx_count, mid_blocks * sizeof(unsigned)));
-            CUDA_CHECK(cudaMemset(st->d_sx_count, 0, mid_blocks * sizeof(unsigned)));
+            CUDA_CHECK(ggml_cuda_memset_now(st->d_sx_count, 0, mid_blocks * sizeof(unsigned)));
             st->sx_mid_bytes = mid_blocks * sizeof(block_q8_1);
         }
         if (!layer->d_sx_plan) {
@@ -14579,7 +14589,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
             cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
             if (cudaStreamIsCapturing(stream, &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone) {
                 CUDA_CHECK(cudaMalloc((void **) &d_side_ctx, 8 * sizeof(uint32_t)));
-                CUDA_CHECK(cudaMemset(d_side_ctx, 0, 8 * sizeof(uint32_t)));
+                CUDA_CHECK(ggml_cuda_memset_now(d_side_ctx, 0, 8 * sizeof(uint32_t)));
             }
             (void) cudaGetLastError();
         }
