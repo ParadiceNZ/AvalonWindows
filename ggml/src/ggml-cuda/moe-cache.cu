@@ -2623,6 +2623,8 @@ static bool moe_cache_d3dkmt_free(int physical, size_t & free_out, size_t & tota
 
 // WATCH: this process's VRAM budget and usage on the device's adapter (WDDM moves allocations to system memory while
 // the usage is over the budget, which drops when another program takes VRAM)
+static size_t moe_cache_env_mb(const char * name, size_t dflt);   // (defined with the other settings)
+
 static bool moe_cache_d3dkmt_budget(int physical, uint64_t & budget, uint64_t & usage) {
     using open_fn  = NTSTATUS (APIENTRY *)(D3DKMT_OPENADAPTERFROMLUID *);
     using query_fn = NTSTATUS (APIENTRY *)(D3DKMT_QUERYVIDEOMEMORYINFO *);
@@ -2717,6 +2719,23 @@ static bool moe_cache_prepare_budget(
                 free_memory = free_memory > other_processes ? free_memory - other_processes : 0;
                 MOE_CACHE_LOG("[moe-cache] CUDA%d free source=d3dkmt unavailable, hip minus %zu MiB for other processes: %zu MiB\n",
                         device.physical, other_processes >> 20, free_memory >> 20);
+            }
+            // WATCH: the watch holds the process to WDDM's budget for it (QueryVideoMemoryInfo), which is below the card's
+            // size (22612 of 24516 MiB on a 24 GB card, 8 Dec.): a cache sized from the free VRAM alone was over that budget at
+            // every start, and shrunk again 3 s later. Sized within the budget's room from the start instead.
+            // GGML_CUDA_MOE_CACHE_FREE_SOURCE=hip skips this too.  Less a slack for what the process allocates after
+            // the cache is sized (Qwen4-35B, 4 slots, MTP, 8 Dec.: about 780 MiB, so a 512 MiB reserve left it 264 MiB
+            // over at every start): GGML_CUDA_MOE_CACHE_WDDM_SLACK_MB, 1024 by default (the watch's own margin)
+            static const uint64_t wddm_slack = (uint64_t) moe_cache_env_mb("GGML_CUDA_MOE_CACHE_WDDM_SLACK_MB", 1024) << 20;
+            uint64_t wddm_budget = 0, wddm_usage = 0;
+            if (moe_cache_d3dkmt_budget(device.physical, wddm_budget, wddm_usage) && wddm_budget > 0) {
+                const size_t room = wddm_budget > wddm_usage + wddm_slack ? (size_t) (wddm_budget - wddm_usage - wddm_slack) : 0;
+                if (room < free_memory) {
+                    MOE_CACHE_LOG("[moe-cache] CUDA%d free source=wddm budget: %zu MiB (budget %llu MiB, usage %llu MiB, slack %llu MiB), was %zu MiB\n",
+                            device.physical, room >> 20, (unsigned long long) (wddm_budget >> 20),
+                            (unsigned long long) (wddm_usage >> 20), (unsigned long long) (wddm_slack >> 20), free_memory >> 20);
+                    free_memory = room;
+                }
             }
 #endif
         }
@@ -15054,9 +15073,12 @@ static void moe_cache_watch_device(moe_cache_session & session, moe_cache_device
     }
     if (usage + steady <= budget || !d.watch_footprint) {
         d.watch_footprint = usage;
-    } else {
+    } else if (!session.release_wanted.load()) {
         d.watch_footprint = std::max(d.watch_footprint, usage);
     }
+    // (not while a resize waits: then the compute buffers are given back and allocated on their own, outside the slab -
+    // moe_cache_borrow lends nothing - and the usage rises by them (3990 + 1323 MiB, 8 Dec.: 22860 to 24529 MiB) only
+    // until the resize, after which they borrow from the new slab again; counted, they cut the cache 1.7 GB too far)
     const uint64_t last = d.watch_last_budget;
     d.watch_last_budget = budget;
     const uint64_t fp = d.watch_footprint;
