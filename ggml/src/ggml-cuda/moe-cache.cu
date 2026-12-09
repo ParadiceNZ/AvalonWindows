@@ -656,6 +656,7 @@ struct moe_cache_device {
     size_t watch_full_limit = 0;      // budget_limit of the first build: a grow stops there
     uint64_t watch_footprint = 0;     // the VRAM this process wants: its usage when not short of budget
     uint64_t watch_last_budget = 0;
+    uint64_t watch_launch_budget = 0; // the budget at the first reading: a grow never plans past it (a passing rise)
     int64_t watch_short_us = 0;       // since when the footprint is over the budget (0: it is not)
     int64_t watch_room_us = 0;        // since when there is room to grow (0: there is not)
     size_t preload_bytes = 0;   // what moe_cache_preload installed (EXPERT SPLIT, DEAL=2: where the next card's band starts)
@@ -1227,8 +1228,19 @@ static moe_cache_config moe_cache_read_config() {
 // slab (moe_cache_build_pending), the dense attention kernels no longer spill (no ROCr scratch on each hardware queue);
 // left after the sizing over a 22-request session at 20 GiB: 91 MiB (Qwen3.8), 133 (Qwen4), and the card's 76 MiB
 // above the 19.91 GiB line. Also the default margin of --fit, which sets the reserve when it runs.
+#if defined(GGML_USE_HIP) && defined(_WIN32)
+static bool moe_cache_watch_on();
+#endif
 static size_t moe_cache_recommended_reserve_bytes(size_t total_vram) {
     constexpr size_t MiB = 1024 * 1024;
+#if defined(GGML_USE_HIP) && defined(_WIN32)
+    // AUTORESIZE: the reserve is also the headroom kept under WDDM's budget, at load and at every resize. At 300 MiB (or
+    // 256) the process started ~200 MiB under the budget, the first program that took VRAM put it over, and after the
+    // grow back its allocations moved out stayed out (12-16 t/s; with 1024: 105-121 t/s again, 9 Dec.)
+    if (moe_cache_watch_on()) {
+        return 1024 * MiB;
+    }
+#endif
     return std::min<size_t>(300 * MiB, total_vram / 4);
 }
 
@@ -2729,17 +2741,15 @@ static bool moe_cache_prepare_budget(
             // WATCH: the watch holds the process to WDDM's budget for it (QueryVideoMemoryInfo), which is below the card's
             // size (22612 of 24516 MiB on a 24 GB card, 8 Dec.): a cache sized from the free VRAM alone was over that budget at
             // every start, and shrunk again 3 s later. Sized within the budget's room from the start instead.
-            // GGML_CUDA_MOE_CACHE_FREE_SOURCE=hip skips this too.  Less a slack for what the process allocates after
-            // the cache is sized (Qwen4-35B, 4 slots, MTP, 8 Dec.: about 780 MiB, so a 512 MiB reserve left it 264 MiB
-            // over at every start): GGML_CUDA_MOE_CACHE_WDDM_SLACK_MB, 1024 by default (the watch's own margin)
-            static const uint64_t wddm_slack = (uint64_t) moe_cache_env_mb("GGML_CUDA_MOE_CACHE_WDDM_SLACK_MB", 1024) << 20;
+            // GGML_CUDA_MOE_CACHE_FREE_SOURCE=hip skips this too. The reserve (GGML_CUDA_MOE_CACHE_RESERVE_MB, 1024 by
+            // default with AUTORESIZE) comes off it as off the free VRAM
             uint64_t wddm_budget = 0, wddm_usage = 0;
             if (moe_cache_watch_on() && moe_cache_d3dkmt_budget(device.physical, wddm_budget, wddm_usage) && wddm_budget > 0) {
-                const size_t room = wddm_budget > wddm_usage + wddm_slack ? (size_t) (wddm_budget - wddm_usage - wddm_slack) : 0;
+                const size_t room = wddm_budget > wddm_usage ? (size_t) (wddm_budget - wddm_usage) : 0;
                 if (room < free_memory) {
-                    MOE_CACHE_LOG("[moe-cache] CUDA%d free source=wddm budget: %zu MiB (budget %llu MiB, usage %llu MiB, slack %llu MiB), was %zu MiB\n",
+                    MOE_CACHE_LOG("[moe-cache] CUDA%d free source=wddm budget: %zu MiB (budget %llu MiB, usage %llu MiB), was %zu MiB\n",
                             device.physical, room >> 20, (unsigned long long) (wddm_budget >> 20),
-                            (unsigned long long) (wddm_usage >> 20), (unsigned long long) (wddm_slack >> 20), free_memory >> 20);
+                            (unsigned long long) (wddm_usage >> 20), free_memory >> 20);
                     free_memory = room;
                 }
             }
@@ -15071,11 +15081,13 @@ static bool moe_cache_rebuild(moe_cache_session & session, moe_cache_device & de
 // it moved out); short of budget for 3 s with the budget steady (15 s at most), the cache gives back the shortfall and a margin
 static void moe_cache_watch_device(moe_cache_session & session, moe_cache_device & d, uint64_t budget, uint64_t usage,
                                    int64_t now, void * stream) {
-    static const uint64_t margin = (uint64_t) moe_cache_env_mb("GGML_CUDA_MOE_CACHE_WATCH_MARGIN_MB", 1024) << 20;
+    // the headroom kept under the budget: the device's reserve (GGML_CUDA_MOE_CACHE_RESERVE_MB, 1024 by default here)
+    const uint64_t margin = d.budget_reserve_bytes;
     constexpr int64_t settle_us = 3000000, settle_max_us = 15000000, grow_us = 30000000;
     constexpr uint64_t steady = 256ull << 20, grow_min = 1024ull << 20;
     if (!d.watch_full_limit) {
         d.watch_full_limit = d.budget_limit;
+        d.watch_launch_budget = budget;
     }
     if (usage + steady <= budget || !d.watch_footprint) {
         d.watch_footprint = usage;
@@ -15105,9 +15117,13 @@ static void moe_cache_watch_device(moe_cache_session & session, moe_cache_device
         limit = d.budget_limit > cut ? d.budget_limit - (size_t) cut : 0;
     } else {
         d.watch_short_us = 0;
-        const uint64_t room = budget - fp;
-        if (d.budget_limit >= d.watch_full_limit || room < margin + grow_min) {
-            d.watch_room_us = 0;
+        // a grow plans within the budget at load: WDDM raised it for a moment (23748 MiB against 22175 at load, 9 Dec.),
+        // a grow to fill that was over budget again 9 s later
+        const uint64_t cap = d.watch_launch_budget ? std::min(budget, d.watch_launch_budget) : budget;
+        const uint64_t room = cap > fp ? cap - fp : 0;
+        const uint64_t change = last > budget ? last - budget : budget - last;
+        if (d.budget_limit >= d.watch_full_limit || room < margin + grow_min || change >= steady) {
+            d.watch_room_us = 0;   // (and the budget steady for the whole wait)
             session.release_wanted.store(false);   // no resize waits any more
             return;
         }
