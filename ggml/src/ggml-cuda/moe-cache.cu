@@ -872,15 +872,12 @@ static void moe_cache_budget_remove_participant(
     state.participants = std::max(state.participants - 1, 0);
 }
 
-// NVIDIA: at 400 MiB a 19k prefill ran out of memory once in a few servers (RTX 4090, 25 Oct.: an 8 MiB stream-k
-// temporary of MMQ from the VMM pool, the card full); at 1024 none did, and the peak left the whole reserve free (no
-// growth seen at 10 Hz, so a transient: cause not found). The reserve, explicit or not, is at least 1024 there.
+// NVIDIA had a reserve of 1024 MiB at least (RTX 4090, 25 Oct.: at 400 MiB a 19k prefill ran out of memory once, an
+// 8 MiB stream-k temporary of MMQ the last straw). The cause (RTX 3060 Ti, 9 Dec.): cuBLAS's first handle loads its
+// kernels, 166 MiB taken at the prompt's first product it serves, after the cache took its budget. The handle is now
+// made before the budget (moe_cache_prepare_budget): the reserve is the same on every platform
 static size_t moe_cache_platform_reserve_bytes(size_t reserve_bytes) {
-#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     return reserve_bytes;
-#else
-    return std::max<size_t>(reserve_bytes, 1024ull * 1024 * 1024);
-#endif
 }
 
 static bool moe_cache_budget_register(moe_cache_session & session) {
@@ -1964,11 +1961,15 @@ static void moe_cache_prepare_queues(void * opaque, const struct ggml_cgraph * g
         if (!device.fill_stream) {
             int least_priority = 0;
             int greatest_priority = 0;
-            if (cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority) != cudaSuccess ||
+            // HRX: a copy stream (SDMA; else the context's shared queue), no queue to prime on SDMA
+            bool transfer = false;
+            if (ggml_cuda_runtime_is_hrx() ?
+                    ggml_cuda_stream_create_copy(&device.fill_stream, cudaStreamNonBlocking, &transfer, false) != cudaSuccess :
+                    cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority) != cudaSuccess ||
                     cudaStreamCreateWithPriority(&device.fill_stream, cudaStreamNonBlocking, least_priority) != cudaSuccess) {
                 (void) cudaGetLastError();
                 device.fill_stream = nullptr;
-            } else {
+            } else if (!transfer) {
                 k_moe_cache_queue_prime<<<1, 1, 0, device.fill_stream>>>();
                 (void) cudaStreamSynchronize(device.fill_stream);
             }
@@ -2126,7 +2127,8 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
         ggml_cuda_set_device(device->logical);
         cudaError_t error = cudaSuccess;
         if (!stream) {
-            error = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+            error = ggml_cuda_runtime_is_hrx() ? ggml_cuda_stream_create_copy(&stream, cudaStreamNonBlocking, nullptr, false) :
+                                                 ggml_cuda_stream_create(&stream, cudaStreamNonBlocking);
         }
         char * bufs[2];
         size_t * caps[2] = {&stage_capacity, &stage2_capacity};
@@ -2271,8 +2273,9 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
             error = cudaDeviceGetStreamPriorityRange(
                     &least_priority, &greatest_priority);
             if (error == cudaSuccess) {
-                error = cudaStreamCreateWithPriority(
-                        &stream, cudaStreamNonBlocking, least_priority);
+                error = ggml_cuda_runtime_is_hrx() ?
+                        ggml_cuda_stream_create_copy(&stream, cudaStreamNonBlocking, nullptr, false) :
+                        cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, least_priority);
             } else {
                 (void)cudaGetLastError();
                 error = cudaStreamCreateWithFlags(
@@ -2697,6 +2700,17 @@ static bool moe_cache_prepare_budget(
     device.budget_ready = true;
 
     ggml_cuda_set_device(device.logical);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // cuBLAS's first handle on a device loads its kernels (166 MiB, RTX 3060 Ti, CUDA 12.8): made here, the free memory
+    // read below counts them (a backend's own handle then costs its workspace, 8 MiB)
+    {
+        static cublasHandle_t warm[GGML_CUDA_MAX_DEVICES] = {};
+        if (device.logical >= 0 && device.logical < GGML_CUDA_MAX_DEVICES && !warm[device.logical] &&
+                cublasCreate(&warm[device.logical]) != CUBLAS_STATUS_SUCCESS) {
+            warm[device.logical] = nullptr;
+        }
+    }
+#endif
     size_t free_memory = 0;
     size_t total_memory = 0;
     cudaError_t error = cudaMemGetInfo(&free_memory, &total_memory);
@@ -4415,7 +4429,17 @@ static std::mutex g_ram_plan_mu;   // taken after a session's mu, never before
 // first graph (moe_cache_host_experts), then set by each card's decision (moe_cache_experts_fit).
 static std::atomic<int> g_experts_all_in_ram{-1};
 
+// a card whose cache reserved no zone for the ring (8 GiB at 262k: a 556 MiB slab, no zone of 450 MiB in it): the
+// scheduler hosted the prompt's blocks for a ring that never came, and each one fell back to a copy of its whole layer
+// into pool memory (ggml_cuda_moe_block_grouped_host): an illegal access on an RTX 3060 Ti, Qwen4-35B-A3B at -ub 4096.
+// Set by the zone's setup (moe_cache_setup_zone), before the prompt's first graph: no ring then, the path of
+// GGML_CUDA_MOE_RING_PREFILL=0
+static std::atomic<bool> g_ring_no_zone{false};
+
 static bool moe_cache_ring_usable() {
+    if (g_ring_no_zone.load(std::memory_order_relaxed)) {
+        return false;
+    }
     // GGML_CUDA_MOE_RING_ARENA=0: no ring with a part of the experts in the arena (the prefetch reads them, 66182c6a1);
     // by default the ring reads them through the arena itself (ggml_cuda_moe_ring_block)
     static const bool ring_arena = !getenv("GGML_CUDA_MOE_RING_ARENA") || atoi(getenv("GGML_CUDA_MOE_RING_ARENA")) != 0;
@@ -6171,6 +6195,15 @@ static size_t moe_cache_zone_bytes(const moe_cache_session & session) {
     return env_bytes;
 }
 
+// the zones reserved for the prefetch, the prefill ring's when it is on: none, no ring (g_ring_no_zone)
+static void moe_cache_ring_zone_count(const moe_cache_device & device, int zones) {
+    static const bool ring_prefill = getenv("GGML_CUDA_MOE_RING_PREFILL") && atoi(getenv("GGML_CUDA_MOE_RING_PREFILL")) > 0;
+    if (ring_prefill && zones == 0 && !g_ring_no_zone.exchange(true)) {
+        GGML_LOG_WARN("[moe-cache] CUDA%d: no zone for the prefill ring, the prompt's experts take the hosted path\n",
+                device.physical);
+    }
+}
+
 // Mark the tail of the first n_zones eligible pools as lendable: one prefetch slot each,
 // so that a prefill evicts a little of every expert type rather than a lot of one.
 // Nothing else changes: until lent, the zone is ordinary cache.
@@ -6223,6 +6256,7 @@ static void moe_cache_setup_zone(moe_cache_device & device, size_t zone_bytes, i
                     device.physical, zones, n_zones, zones == 1 ? ", the prefill ring takes it alone" :
                     zones < 2 ? ", the prefetch will not borrow (the slab lends it all)" : "");
         }
+        moe_cache_ring_zone_count(device, zones);
         return;
     }
     // the pools that can lend, and the entries of one slot in each
@@ -6311,6 +6345,7 @@ static void moe_cache_setup_zone(moe_cache_device & device, size_t zone_bytes, i
                 device.physical, equipped, n_zones,
                 equipped < 2 ? ", the prefetch will not borrow" : "");
     }
+    moe_cache_ring_zone_count(device, equipped);
 }
 
 
@@ -9922,7 +9957,7 @@ static void moe_arena_restore_start_locked(moe_cache_session & sess, moe_cache_d
         }
         static thread_local cudaStream_t stream = nullptr;
         ggml_cuda_set_device(d->logical);
-        if (!stream && cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+        if (!stream && ggml_cuda_stream_create(&stream, cudaStreamNonBlocking) != cudaSuccess) {
             (void) cudaGetLastError();
             return;
         }
@@ -11878,13 +11913,27 @@ static double moe_cache_link_rate(const moe_cache_device & device, std::string &
     return take ? measured : caps;
 }
 
-// the CPU rows' team: one thread per physical core the process may run on (its affinity mask, SMT siblings counted
-// once); elsewhere, or when the topology is not readable, half the hardware threads
+#if defined(__linux__)
+// the process's CPUs as the library is loaded. Read later, the calling thread's mask can be one core: ggml-cpu binds its
+// OpenMP team (OMP_PROC_BIND=spread, OMP_PLACES=cores), the calling thread included, at its first graph, and a graph with
+// a CPU split runs before the first hosted block (an LM-head-only LoRA, #156: the CPU rows on 1 thread instead of 8)
+static const struct moe_initial_affinity {
+    cpu_set_t set;
+    bool      ok;
+    moe_initial_affinity() {
+        CPU_ZERO(&set);
+        ok = sched_getaffinity(0, sizeof(set), &set) == 0;
+    }
+} g_moe_initial_affinity;
+#endif
+
+// the CPU rows' team: one thread per physical core the process may run on (its affinity mask as the library was loaded,
+// SMT siblings counted once); elsewhere, or when the topology is not readable, half the hardware threads
 static int moe_hosted_default_threads() {
     const int hw = std::max(1, (int) std::thread::hardware_concurrency());
 #if defined(__linux__)
-    cpu_set_t mask;
-    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+    if (g_moe_initial_affinity.ok) {
+        const cpu_set_t & mask = g_moe_initial_affinity.set;
         std::set<std::string> cores;
         for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
             if (!CPU_ISSET(cpu, &mask)) {
@@ -12439,7 +12488,7 @@ static void moe_split_cards_create(moe_cache_session & session, moe_hosted_state
         for (int r = 0; r < rows; r++) {
             act_ids[r] = r / n_used;
         }
-        const bool ok = cudaStreamCreateWithFlags(&card.stream, cudaStreamNonBlocking) == cudaSuccess &&
+        const bool ok = ggml_cuda_stream_create(&card.stream, cudaStreamNonBlocking) == cudaSuccess &&
             cudaMalloc((void **) &card.d_last, MOE_SPLIT_MAX_SLOTS * sizeof(uint32_t)) == cudaSuccess &&
             ggml_cuda_memset_now(card.d_last, 0, MOE_SPLIT_MAX_SLOTS * sizeof(uint32_t)) == cudaSuccess &&
             cudaMalloc((void **) &card.d_seq, sizeof(uint32_t)) == cudaSuccess &&
@@ -12777,7 +12826,7 @@ static void moe_cache_ring_zone(void * opaque, void * backend, void * base, size
     if (!device->ring) {
         device->ring = new moe_ring_state();
         moe_ring_state & r = *device->ring;
-        CUDA_CHECK(cudaStreamCreateWithFlags(&r.copy, cudaStreamNonBlocking));
+        CUDA_CHECK(ggml_cuda_stream_create_copy(&r.copy, cudaStreamNonBlocking));
         r.done.resize(moe_ring_state::P);
         r.copied.resize(moe_ring_state::P);
         for (int k = 0; k < moe_ring_state::P; k++) {

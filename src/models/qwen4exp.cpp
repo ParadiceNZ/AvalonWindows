@@ -616,8 +616,16 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 
     // small token batches: the embedding rows gathered by the host (llm_graph_input_qwen4exp_tok_host)
     static const bool host_embd_on = !getenv("LLAMA_HOST_EMBD") || atoi(getenv("LLAMA_HOST_EMBD")) != 0;
+    bool embd_has_lora = false;
+    for (const auto & lora : *loras) {
+        if ((model.tok_embd && lora.first->get_weight(model.tok_embd) != nullptr) ||
+            (model.per_layer_tok_embd && lora.first->get_weight(model.per_layer_tok_embd) != nullptr)) {
+            embd_has_lora = true;
+            break;
+        }
+    }
     const bool host_embd = host_embd_on && ubatch.token && !ubatch.embd && n_tokens <= QWEN4EXP_HOST_EMBD_MAX_TOKENS &&
-                           loras->empty() && hparams.n_embd_inp() == n_embd && hparams.f_embedding_scale == 0.0f &&
+                           !embd_has_lora && hparams.n_embd_inp() == n_embd && hparams.f_embedding_scale == 0.0f &&
                            qwen4exp_host_table(model.tok_embd) && hparams.ple_n_heads > 0 &&
                            qwen4exp_host_table(model.per_layer_tok_embd) &&
                            // the GPU backend waits for the rows, the hosted MoE serves its mailboxes (at most 64 routed rows)
@@ -725,9 +733,13 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         ggml_build_forward_expand(gf, ple_emb);
     }
 
-    // DIAGNOSTIC LLAMA_DFLASH_TAP=mix: a DFlash tap is the layer's attention input after its hc mix (SGLang PR #38642)
-    // instead of the plain mean of the streams (PR #45142, glm5_next)
-    static const bool tap_mix = getenv("LLAMA_DFLASH_TAP") && strcmp(getenv("LLAMA_DFLASH_TAP"), "mix") == 0;
+    // a DFlash tap of Qwen4-35B-A3B is the layer's attention input after its hc mix (SGLang PR #38642), what RadixArk's
+    // drafter was trained on: +13 to +22 % of generation against the plain mean of the streams (PR #45142, glm5_next),
+    // EN, FR and GSM8K. Qwen3.8 keeps the mean. LLAMA_DFLASH_TAP=mix or =mean forces one or the other
+    static const char * tap_env = getenv("LLAMA_DFLASH_TAP");
+    const bool tap_mix = tap_env && strcmp(tap_env, "mix")  == 0 ? true
+                       : tap_env && strcmp(tap_env, "mean") == 0 ? false
+                       : model.type == LLM_TYPE_35B_A3B;
     for (int il = il0; il < il1; ++il) {
         const bool tap = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
         if (tap && !tap_mix) {

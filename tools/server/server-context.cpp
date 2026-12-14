@@ -575,6 +575,10 @@ struct server_slot {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
         }
 
+        // and the configured length, which sized the batch's outputs (server_output_limits): 0 drafts nothing, where
+        // an implementation reads it as no limit (#161)
+        n_draft_max = std::min(n_draft_max, common_speculative_n_max(spec));
+
         SLT_DBG(*this, "max possible draft: %d\n", n_draft_max);
 
         return n_draft_max;
@@ -1624,6 +1628,24 @@ private:
                 SRV_INF("model (%.1f GiB) is larger than RAM (%.1f GiB): prompt cache disabled, use `--cache-ram N` to force it\n",
                         model_bytes / 1073741824.0, ram_total / 1073741824.0);
                 params_base.cache_ram_mib = 0;
+            }
+        }
+
+        // the prompt cache gets what the RAM has left once everything is loaded (the experts, the vision projector, the
+        // reserved compute buffers), less the margin kept for the rest of the machine (GGML_CUDA_MOE_ARENA_MARGIN_MB,
+        // 4096 MiB, the expert arena's): with Qwen4 on 32 GB the experts take ~20 GiB, and a 2 GiB prompt cache plus a
+        // vision projector on the CPU pushed the desktop to swap, then to the OOM killer. Measured once, here.
+        if (params_base.cache_ram_mib != 0) {
+            const size_t room = llama_get_memory_report(ctx_tgt).host_available;   // 0 when unknown (not Linux)
+            if (room > 0) {
+                const char *  m          = getenv("GGML_CUDA_MOE_ARENA_MARGIN_MB");
+                const int64_t margin_mib = m ? atoll(m) : 4096;
+                const int64_t left_mib   = std::max<int64_t>(0, (int64_t) (room >> 20) - margin_mib);
+                if (params_base.cache_ram_mib < 0 || params_base.cache_ram_mib > left_mib) {
+                    SRV_INF("prompt cache limited to %lld MiB (asked: %d): RAM left after loading %zu MiB, %lld MiB kept free\n",
+                            (long long) left_mib, params_base.cache_ram_mib, room >> 20, (long long) margin_mib);
+                    params_base.cache_ram_mib = (int32_t) std::min<int64_t>(left_mib, INT32_MAX);
+                }
             }
         }
 
