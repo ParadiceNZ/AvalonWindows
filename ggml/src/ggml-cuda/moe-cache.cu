@@ -12075,6 +12075,13 @@ static void moe_cache_pcie_bench(moe_hosted_state * st, moe_cache_device & devic
                 break;
             }
         }
+        // the expert arena (Windows, #104): the fills copy from its registered pieces, not from the mapping
+        for (const auto & p : device.arena_pieces) {
+            if (!src && p.first && p.second >= bytes) {
+                src = p.first;
+                registered = true;
+            }
+        }
         for (const auto & t : device.seen_tensors) {
             if (!src && t.second.bytes >= bytes) {
                 src = (const char *) t.first;
