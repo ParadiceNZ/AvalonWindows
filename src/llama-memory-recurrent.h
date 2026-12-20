@@ -68,6 +68,7 @@ public:
 
     uint32_t head = 0; // the location where the batch will be placed in the cache (see find_slot())
     uint32_t size = 0; // total number of cells, shared across all sequences
+    uint32_t n_layer_state = 0; // layers that hold a recurrent state (0: positions are tracked, nothing is stored)
     uint32_t used = 0; // used cells (i.e. at least one seq_id)
 
     // number of recurrent-state snapshots per seq for rollback; tensors are widened to (1 + n_rs_seq) groups
@@ -87,6 +88,7 @@ public:
     // TODO: optimize for recurrent state needs
     struct mem_cell {
         llama_pos pos  = -1;
+        bool      pos_after_embd = false; // pos came from an embedding (image) ubatch: multi-section positions, no 1:1 step
         int32_t   src  = -1; // used to know where states should be copied from
         int32_t   src0 = -1; // like src, but only used when setting the inputs (allowing to copy once)
         int32_t   tail = -1;
@@ -119,6 +121,17 @@ public:
 
     // the control of the next graph's replay (n_prefix, read_half, defer), and the state it leaves (once per graph)
     void gdn_ctl_take(int32_t * ctl, uint32_t n_seq_tokens);
+
+    // the commit of the replay_n kept tokens made apart, as soon as they are known (after a speculative step's
+    // seq_rm, else before the next graph): one kernel on a stream of its own (ggml_backend_cuda_gdn_commit), the next
+    // graph waits for it; then nothing is left to replay. GGML_CUDA_GDN_COMMIT_ASYNC=0: the next graph replays
+    void gdn_commit_now();
+    // the host waits for that commit before touching the states
+    void gdn_commit_wait() const;
+    bool (*gdn_commit_fn)(const ggml_tensor *, float * const *, float * const *, int, int, int, int, int64_t, int64_t,
+                          int, int) = nullptr;
+    void (*gdn_commit_wait_fn)(const ggml_tensor *) = nullptr;
+    bool seq_rm_impl(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
 
     // per layer
     std::vector<ggml_tensor *> r_l;
