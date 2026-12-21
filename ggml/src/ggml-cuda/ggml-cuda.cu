@@ -2610,7 +2610,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
 // tiles and MMVQ stays ahead (148 vs 173 us at 8). GGML_CUDA_Q4K_WIDE_MMQ=0: MMVQ up to 8 columns as before
 static bool ggml_cuda_rdna3_q4k_wide_mmq(const ggml_tensor * src0, int64_t ne11, int cc) {
     static const bool on = !getenv("GGML_CUDA_Q4K_WIDE_MMQ") || atoi(getenv("GGML_CUDA_Q4K_WIDE_MMQ")) != 0;
-    return on && GGML_CUDA_CC_IS_RDNA3(cc) && src0->type == GGML_TYPE_Q4_K && ne11 >= 7 && ne11 <= MMVQ_MAX_BATCH_SIZE &&
+    return on && GGML_CUDA_CC_IS_RDNA3(cc) && (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q4_G) && ne11 >= 7 && ne11 <= MMVQ_MAX_BATCH_SIZE &&
            src0->ne[1] >= 16384 && src0->ne[2] == 1 && src0->ne[3] == 1;
 }
 
@@ -11403,6 +11403,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     }
                 }
 #endif // GGML_USE_MUSA
+                if (a->type == GGML_TYPE_Q4_G && op->op != GGML_OP_MUL_MAT) {
+                    return false; // dense products only (no expert kernels)
+                }
                 switch (a->type) {
                     case GGML_TYPE_F32:
                     case GGML_TYPE_F16:
@@ -11418,6 +11421,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q2_K:
                     case GGML_TYPE_Q3_K:
                     case GGML_TYPE_Q4_K:
+                    case GGML_TYPE_Q4_G:
                     case GGML_TYPE_Q5_K:
                     case GGML_TYPE_Q6_K:
                     case GGML_TYPE_Q8_K:
@@ -11464,6 +11468,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q2_K:
                     case GGML_TYPE_Q3_K:
                     case GGML_TYPE_Q4_K:
+                    case GGML_TYPE_Q4_G:
                     case GGML_TYPE_Q5_K:
                     case GGML_TYPE_Q6_K:
                     case GGML_TYPE_IQ2_XXS:
