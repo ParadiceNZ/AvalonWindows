@@ -55,6 +55,11 @@ void ggml_cuda_moe_split_capture_end(int device, const void * owner);
 void ggml_cuda_moe_split_graph_launch(int device, const void * owner);
 // Windows, GGML_CUDA_MOE_CACHE_AUTORESIZE=1: the cache resized to the VRAM budget WDDM gives the process (read every 2 s); called between graphs
 void ggml_cuda_moe_cache_watch(int device, void * stream);
+// the hosted blocks recorded into a graph (owner: its ggml_cuda_graph), served by the server thread at each of its
+// launches: a replay's blocks must not wait for the thread that launched it to synchronize the stream
+void ggml_cuda_moe_hosted_capture_begin(const void * owner);
+void ggml_cuda_moe_hosted_capture_end(const void * owner);
+void ggml_cuda_moe_hosted_graph_launch(const void * owner);
 // a hosted MoE block exists (its kernels may wait for the host)
 bool ggml_cuda_moe_hosted_active();   // cudaStream_t, cudaEvent_t, the stream's device
 #if defined(GGML_USE_HIP)
