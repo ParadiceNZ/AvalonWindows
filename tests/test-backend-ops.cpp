@@ -14612,6 +14612,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_G, GGML_TYPE_F32, 256, n, 6656, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_G, GGML_TYPE_F32, 128, n, 19968, {1, 1}, {1, 1}));
     }
+    // Glimmer's gate/up and output head at 7 - 8 columns (the RDNA3 wide-MMQ rule, GGML_CUDA_Q4K_WIDE_MMQ)
+    for (int n : {7, 8}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_G, GGML_TYPE_F32, 19968, n, 6656, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_G, GGML_TYPE_F32, 202048, n, 6656, {1, 1}, {1, 1}));
+    }
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_IQ4_NL, 256, 1, {24, 16, 7, 0}));
     // mmvf: float matrices (qwen4exp's indexer key and query projections: 128 and 512 rows of 2560)
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_F32, 2560, 3, {128, 512, 0, 0}));

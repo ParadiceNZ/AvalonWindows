@@ -2607,10 +2607,11 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
 
 // RDNA3, Q4_K at 7 or 8 columns with many output rows (Muse Glimmer's gate/up, 19968 x 6656): MMQ beats MMVQ
 // (7900 XTX: 130.6 vs 137.9 us at 7, 131.1 vs 147.6 at 8); with few rows (its down, 6656 x 19968) MMQ has too few
-// tiles and MMVQ stays ahead (148 vs 173 us at 8). GGML_CUDA_Q4K_WIDE_MMQ=0: MMVQ up to 8 columns as before
+// tiles and MMVQ stays ahead (148 vs 173 us at 8). GGML_CUDA_Q4K_WIDE_MMQ=0: MMVQ up to 8 columns as before.
+// Not Q4_G: its MMVQ decode is cheaper and it stays on MMVQ (Muse Glimmer, DFlash at 262k: verify 23.47 vs 24.11 ms a step)
 static bool ggml_cuda_rdna3_q4k_wide_mmq(const ggml_tensor * src0, int64_t ne11, int cc) {
     static const bool on = !getenv("GGML_CUDA_Q4K_WIDE_MMQ") || atoi(getenv("GGML_CUDA_Q4K_WIDE_MMQ")) != 0;
-    return on && GGML_CUDA_CC_IS_RDNA3(cc) && (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q4_G) && ne11 >= 7 && ne11 <= MMVQ_MAX_BATCH_SIZE &&
+    return on && GGML_CUDA_CC_IS_RDNA3(cc) && src0->type == GGML_TYPE_Q4_K && ne11 >= 7 && ne11 <= MMVQ_MAX_BATCH_SIZE &&
            src0->ne[1] >= 16384 && src0->ne[2] == 1 && src0->ne[3] == 1;
 }
 
