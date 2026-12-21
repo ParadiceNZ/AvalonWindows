@@ -2079,12 +2079,41 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
 
+        // DIAGNOSTIC LLAMA_DFLASH_DRAFT_TIMING=1 (adds two syncs): the draft step's parts, mean every 200 drafts: the
+        // wait for the queued injection of the verified rows, the drafter's block (launch + GPU), the selection
+        static const bool dt_on = getenv("LLAMA_DFLASH_DRAFT_TIMING") && atoi(getenv("LLAMA_DFLASH_DRAFT_TIMING")) != 0;
+        static int64_t dt_inj = 0, dt_launch = 0, dt_blk = 0, dt_sel = 0, dt_n = 0;
+        int64_t dt0 = 0, dt1 = 0, dt2 = 0;
+        if (dt_on) {
+            dt0 = ggml_time_us();
+            llama_synchronize(ctx_dft);
+            dt1 = ggml_time_us();
+        }
+
         // decode all sequence's noise block in a single batch
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
         }
+        if (dt_on) {
+            dt2 = ggml_time_us();
+            llama_synchronize(ctx_dft);
+            const int64_t dt3 = ggml_time_us();
+            dt_inj += dt1 - dt0; dt_launch += dt2 - dt1; dt_blk += dt3 - dt1;
+        }
+        struct dt_sel_t {
+            bool on; int64_t t0; int64_t & acc; int64_t & n; int64_t & a, & b, & c, & d;
+            ~dt_sel_t() {
+                if (!on) return;
+                acc += ggml_time_us() - t0;
+                if (++n % 200 == 0) {
+                    const double f = 1e-3 / n;
+                    LOG_INF("dflash draft timing: %lld drafts, injection wait %.2f ms, block %.2f ms (launch %.2f), selection %.2f ms\n",
+                            (long long) n, a*f, c*f, b*f, d*f);
+                }
+            }
+        } dt_sel_guard { dt_on, dt_on ? ggml_time_us() : 0, dt_sel, dt_n, dt_inj, dt_launch, dt_blk, dt_sel };
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {

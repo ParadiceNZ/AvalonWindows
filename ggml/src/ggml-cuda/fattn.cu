@@ -1004,6 +1004,24 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         ggml_cuda_qattn_i8(ctx, dst);
         return;
     }
+    // DIAGNOSTIC GGML_CUDA_FA_LOG=N: the kernel of the first N calls (at a graph's capture only)
+    {
+        static int fa_log = getenv("GGML_CUDA_FA_LOG") ? atoi(getenv("GGML_CUDA_FA_LOG")) : 0;
+        static std::vector<uint64_t> fa_seen;
+        const uint64_t fa_key = (uint64_t) dst->src[0]->ne[1] << 40 ^ (uint64_t) dst->src[1]->ne[1] << 8 ^ (uint64_t) dst->src[1]->ne[2] ^
+                                (uint64_t) dst->src[1]->type << 60;
+        if (fa_log > 0 && !g_fattn_scratch_query && std::find(fa_seen.begin(), fa_seen.end(), fa_key) == fa_seen.end()) {
+            fa_log--;
+            fa_seen.push_back(fa_key);
+            const ggml_tensor * Q = dst->src[0], * K = dst->src[1], * V = dst->src[2];
+            const int cc = ggml_cuda_info().devices[ctx.device].cc;
+            GGML_LOG_WARN("fa: kernel %d, Q %lld x %lld x %lld, K %s %lld x %lld x %lld (contig alloc %d), V %s, n_kv_max %d, kvq sparse %d, sparse(1,8) %d\n",
+                (int) ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst), (long long) Q->ne[0], (long long) Q->ne[1], (long long) Q->ne[2],
+                ggml_type_name(K->type), (long long) K->ne[0], (long long) K->ne[1], (long long) K->ne[2], (int) ggml_is_contiguously_allocated(K),
+                ggml_type_name(V->type), ggml_get_op_params_i32(dst, 4), (int) ggml_cuda_flash_attn_ext_mma_f16_kv_quant_sparse(cc, dst),
+                (int) ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8));
+        }
+    }
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
