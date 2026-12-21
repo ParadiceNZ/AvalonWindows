@@ -335,6 +335,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
+    // as in ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma (the idea of llama.cpp #31751), one k01 step at a time
+    // for J > 16 (7900 XTX, Q4_K 19968 x 6656 at 16 columns: 133 -> 128 us, 6656 x 19968: 174 -> 168; 24 - 1024 unchanged)
+#pragma unroll (J <= 16 ? MMQ_TILE_NE_K/QI8_1 : 1)
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_1) {
         const int k0 = k00 + k01;
 

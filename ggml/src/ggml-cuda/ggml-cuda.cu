@@ -2605,6 +2605,15 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
     return use_mul_mat_vec_f;
 }
 
+// RDNA3, Q4_K at 7 or 8 columns with many output rows (Muse Glimmer's gate/up, 19968 x 6656): MMQ beats MMVQ
+// (7900 XTX: 130.6 vs 137.9 us at 7, 131.1 vs 147.6 at 8); with few rows (its down, 6656 x 19968) MMQ has too few
+// tiles and MMVQ stays ahead (148 vs 173 us at 8). GGML_CUDA_Q4K_WIDE_MMQ=0: MMVQ up to 8 columns as before
+static bool ggml_cuda_rdna3_q4k_wide_mmq(const ggml_tensor * src0, int64_t ne11, int cc) {
+    static const bool on = !getenv("GGML_CUDA_Q4K_WIDE_MMQ") || atoi(getenv("GGML_CUDA_Q4K_WIDE_MMQ")) != 0;
+    return on && GGML_CUDA_CC_IS_RDNA3(cc) && src0->type == GGML_TYPE_Q4_K && ne11 >= 7 && ne11 <= MMVQ_MAX_BATCH_SIZE &&
+           src0->ne[1] >= 16384 && src0->ne[2] == 1 && src0->ne[3] == 1;
+}
+
 static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
@@ -2620,6 +2629,9 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     // fusion is not universally faster on Pascal
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     if (cc <= GGML_CUDA_CC_PASCAL) {
+        return false;
+    }
+    if (ggml_cuda_rdna3_q4k_wide_mmq(src0, src1->ne[1], cc)) {
         return false;
     }
     // up to MMVQ_MAX_BATCH_SIZE columns (the kernel fuses the gate and the GLU for each), as many as one matrix of
@@ -2761,7 +2773,7 @@ static ggml_cuda_mul_mat_path ggml_cuda_mul_mat_get_path(const ggml_tensor * src
     if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
         return GGML_CUDA_MM_MMF;
     }
-    if (ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+    if (ggml_cuda_should_use_mmvq(src0->type, cc, ne11) && !ggml_cuda_rdna3_q4k_wide_mmq(src0, ne11, cc)) {
         return GGML_CUDA_MM_MMVQ;
     }
     // the dense Q8_0 products of at least 512 columns (the prefill's) by cuBLAS on NVIDIA, the weights converted to F16
@@ -8105,7 +8117,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                    mm->type == GGML_TYPE_F32 && ggml_is_contiguous(mm) &&
                    !ggml_cuda_op_mul_mat_use_fwht(mm) &&
                    !ggml_cuda_should_use_mmvf(w->type, cc, ggml_cuda_info().devices[cuda_ctx->device].warp_size, w->ne, w->nb, a->ne[1]) &&
-                   ggml_cuda_should_use_mmvq(w->type, cc, a->ne[1]);
+                   ggml_cuda_should_use_mmvq(w->type, cc, a->ne[1]) && !ggml_cuda_rdna3_q4k_wide_mmq(w, a->ne[1], cc);
         };
         // a member whose result an existing fusion takes next (bias add, glu) is left alone
         const auto taken_by_fusion = [&](int idx) {
