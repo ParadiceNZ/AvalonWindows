@@ -2,8 +2,64 @@
 #include "dequantize.cuh"
 
 #include <cstdint>
+#include <cstdlib>
 
 #define CUDA_Q8_0_NE_ALIGN 2048
+
+// a non-contiguous q8_0 / q4_0 tensor to a contiguous f16 one, a thread per block of 32 (its 64 bytes written in four
+// 16-byte stores): flash attention's K / V of a quantized cache, a view of n_kv cells (rows of 128), went through
+// dequantize_block (a thread per pair of values, 64 of its 256 threads busy on a row of 128, 2-byte stores): Glimmer's
+// K q8_0 / V q4_0 at 100k cells (2 KV heads) took ~400 us a layer against ~150 us read and written at full bandwidth
+template <ggml_type type>
+static __global__ void dequantize_block_nc_f16_q(const void * __restrict__ vx, half * __restrict__ y,
+        const int64_t nb00, const int64_t ne01, const int64_t ne02, const int64_t n,
+        const int64_t s01, const int64_t s02, const int64_t s03) {
+    for (int64_t i = int64_t(blockIdx.x)*blockDim.x + threadIdx.x; i < n; i += int64_t(gridDim.x)*blockDim.x) {
+        const int64_t ib0  = i % nb00;
+        const int64_t r    = i / nb00;          // the row: (i03*ne02 + i02)*ne01 + i01
+        const int64_t i01  = r % ne01;
+        const int64_t i023 = r / ne01;
+        const int64_t i02  = i023 % ne02;
+        const int64_t i03  = i023 / ne02;
+        const int64_t ib   = i03*s03 + i02*s02 + i01*s01 + ib0;
+
+        half2 h[16];
+        if constexpr (type == GGML_TYPE_Q8_0) {
+            const block_q8_0 * b = (const block_q8_0 *) vx + ib;
+            const float d = __half2float(b->d);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                h[j] = __floats2half2_rn(d*b->qs[2*j + 0], d*b->qs[2*j + 1]);
+            }
+        } else {
+            static_assert(type == GGML_TYPE_Q4_0, "q8_0 or q4_0");
+            const block_q4_0 * b = (const block_q4_0 *) vx + ib;
+            const float d = __half2float(b->d);
+            // element j is the low nibble of qs[j] (j < 16), element j + 16 its high nibble
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int q0 = b->qs[2*j + 0], q1 = b->qs[2*j + 1];
+                h[j]     = __floats2half2_rn(d*((q0 & 0xF) - 8), d*((q1 & 0xF) - 8));
+                h[j + 8] = __floats2half2_rn(d*((q0 >>  4) - 8), d*((q1 >>  4) - 8));
+            }
+        }
+        int4 * dst = (int4 *) (y + i*32);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            dst[k] = ((const int4 *) h)[k];
+        }
+    }
+}
+
+template <ggml_type type>
+static void dequantize_block_nc_f16_q_cuda(const void * vx, half * y,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
+        const int64_t s01, const int64_t s02, const int64_t s03, cudaStream_t stream) {
+    const int64_t nb00 = ne00 / 32;
+    const int64_t n    = nb00*ne01*ne02*ne03;
+    const int64_t nblk = std::min<int64_t>((n + 255) / 256, 65535);
+    dequantize_block_nc_f16_q<type><<<(int) nblk, 256, 0, stream>>>(vx, y, nb00, ne01, ne02, n, s01, s02, s03);
+}
 
 template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static __global__ void dequantize_block(const void * __restrict__ vx, dst_t * __restrict__ y,
@@ -763,6 +819,14 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
 }
 
 to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
+    // GGML_CUDA_NC_DEQUANT_F16=0: q8_0 / q4_0 through dequantize_block as before (the comparison)
+    static const bool nc_q = !(getenv("GGML_CUDA_NC_DEQUANT_F16") && atoi(getenv("GGML_CUDA_NC_DEQUANT_F16")) == 0);
+    if (nc_q && type == GGML_TYPE_Q8_0) {
+        return dequantize_block_nc_f16_q_cuda<GGML_TYPE_Q8_0>;
+    }
+    if (nc_q && type == GGML_TYPE_Q4_0) {
+        return dequantize_block_nc_f16_q_cuda<GGML_TYPE_Q4_0>;
+    }
     switch (type) {
         case GGML_TYPE_F32:
             return convert_unary_cuda<float>;
