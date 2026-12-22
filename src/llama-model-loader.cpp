@@ -1042,6 +1042,40 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(
     return cur;
 }
 
+// LLAMA_Q4K_AS_Q4G: whether the device of buft runs a q4_g MUL_MAT (CPU and CUDA / HIP do; Vulkan, Metal, SYCL and
+// others do not, so their tensors stay q4_K), asked once a buffer type
+static bool q4g_buft_supported(ggml_backend_buffer_type_t buft) {
+    static std::map<ggml_backend_buffer_type_t, bool> cache;
+    const auto it = cache.find(buft);
+    if (it != cache.end()) {
+        return it->second;
+    }
+    bool ok = false;
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (dev) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead()*4,
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx_ptr { ggml_init(params) };
+        if (ctx_ptr) {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx_ptr.get(), GGML_TYPE_Q4_G, 256, 16);
+            ggml_tensor * b = ggml_new_tensor_2d(ctx_ptr.get(), GGML_TYPE_F32, 256, 1);
+            ggml_tensor * op = ggml_mul_mat(ctx_ptr.get(), w, b);
+            w->buffer = ggml_backend_buft_alloc_buffer(buft, 0);
+            ok = ggml_backend_dev_supports_op(dev, op);
+            ggml_backend_buffer_free(w->buffer);
+            w->buffer = nullptr;
+        }
+    }
+    if (!ok) {
+        LLAMA_LOG_WARN("%s: LLAMA_Q4K_AS_Q4G: %s does not run q4_g, its q4_K tensors stay q4_K\n", __func__, ggml_backend_buft_name(buft));
+    }
+    cache[buft] = ok;
+    return ok;
+}
+
 // checks if the weight tensor can be used with the specified buffer type and device
 static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w, ggml_op op, ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev) {
     GGML_ASSERT(w != nullptr);
@@ -1537,7 +1571,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     // equal (Meta's INT4 Muse Glimmer): loaded as q4_g, the same dequantized values in 136 bytes a block instead of 144
     static const bool q4g_on = getenv("LLAMA_Q4K_AS_Q4G") && atoi(getenv("LLAMA_Q4K_AS_Q4G")) != 0;
     if (q4g_on && cur->type == GGML_TYPE_Q4_K && !(flags & TENSOR_ALLOW_RESHAPE) && !(flags & TENSOR_DUPLICATED) && !is_lazy &&
-            !no_alloc && !use_direct_io && !ggml_backend_buft_is_host(buft) && ggml_is_contiguous(cur) && !packed_view) {
+            !no_alloc && !use_direct_io && !ggml_backend_buft_is_host(buft) && ggml_is_contiguous(cur) && !packed_view &&
+            q4g_buft_supported(buft)) {
         const llama_tensor_weight & w = require_weight(tn.str().c_str());
         const int64_t nblocks = ggml_nelements(cur) / llama_q4g::QK;
         std::vector<uint8_t> raw(ggml_nbytes(cur));
